@@ -53,9 +53,7 @@ import pandas as pd
 
 from sklearn.base import BaseEstimator
 from sklearn.base import ClassifierMixin
-
 from sklearn.model_selection import BaseCrossValidator
-
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
 from sklearn.metrics.pairwise import pairwise_distances
@@ -82,6 +80,31 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(self, X, y, reset=True)
+
+        if not isinstance(self.n_neighbors, int) or self.n_neighbors <= 0:
+            raise ValueError("n_neighbors must be a positive integer.")
+
+        if self.n_neighbors > X.shape[0]:
+            msg = (
+                "n_samples={n} (1 sample) is too small for "
+                "n_neighbors={k}"
+            ).format(n=X.shape[0], k=self.n_neighbors)
+            raise ValueError(msg)
+
+        y_1d = np.asarray(y).ravel()
+
+        # Reject continuous targets (required by sklearn estimator checks)
+        if np.issubdtype(y_1d.dtype, np.floating):
+            y_as_int = y_1d.astype(int)
+            if not np.all(y_1d == y_as_int):
+                raise ValueError("Unknown label type: continuous")
+
+        self.X_ = X
+        self.y_ = y_1d
+        self.classes_ = np.unique(self.y_)
+        self._y_encoded_ = np.searchsorted(self.classes_, self.y_)
+
         return self
 
     def predict(self, X):
@@ -97,8 +120,21 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
-        return y_pred
+        check_is_fitted(self, attributes=["X_", "y_", "classes_"])
+        X = validate_data(self, X, reset=False)
+
+        distances = pairwise_distances(X, self.X_, metric="euclidean")
+        nn_idx = np.argsort(distances, axis=1)[:, : self.n_neighbors]
+        neighbor_encoded = self._y_encoded_[nn_idx]
+
+        n_classes = self.classes_.shape[0]
+        y_pred_encoded = np.empty(X.shape[0], dtype=int)
+
+        for i in range(X.shape[0]):
+            counts = np.bincount(neighbor_encoded[i], minlength=n_classes)
+            y_pred_encoded[i] = np.argmax(counts)
+
+        return self.classes_[y_pred_encoded]
 
     def score(self, X, y):
         """Calculate the score of the prediction.
@@ -115,7 +151,9 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        y_pred = self.predict(X)
+        y = np.asarray(y).ravel()
+        return float(np.mean(y_pred == y))
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +193,26 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        if self.time_col == "index":
+            if (
+                not hasattr(X, "index")
+                or not isinstance(X.index, pd.DatetimeIndex)
+            ):
+                raise ValueError("X index must be datetime.")
+            times = X.index
+        else:
+            if not hasattr(X, "columns"):
+                msg = "X must be a DataFrame when time_col is not 'index'."
+                raise ValueError(msg)
+            if self.time_col not in X.columns:
+                raise ValueError("time_col must exist in X.")
+            times = X[self.time_col]
+            if not pd.api.types.is_datetime64_any_dtype(times):
+                raise ValueError("time_col must be datetime.")
+
+        months = pd.Series(times).dt.to_period("M")
+        unique_months = np.array(sorted(months.unique()))
+        return max(len(unique_months) - 1, 0)
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +234,32 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        if self.time_col == "index":
+            if (
+                not hasattr(X, "index")
+                or not isinstance(X.index, pd.DatetimeIndex)
+            ):
+                raise ValueError("X index must be datetime.")
+            times = X.index
+        else:
+            if not hasattr(X, "columns"):
+                msg = "X must be a DataFrame when time_col is not 'index'."
+                raise ValueError(msg)
+            if self.time_col not in X.columns:
+                raise ValueError("time_col must exist in X.")
+            times = X[self.time_col]
+            if not pd.api.types.is_datetime64_any_dtype(times):
+                raise ValueError("time_col must be datetime.")
 
-        n_samples = X.shape[0]
-        n_splits = self.get_n_splits(X, y, groups)
+        months = pd.Series(times).dt.to_period("M")
+        unique_months = np.array(sorted(months.unique()))
+        n_splits = max(len(unique_months) - 1, 0)
+
         for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
-            yield (
-                idx_train, idx_test
-            )
+            train_month = unique_months[i]
+            test_month = unique_months[i + 1]
+
+            idx_train = np.flatnonzero(months == train_month).astype(int)
+            idx_test = np.flatnonzero(months == test_month).astype(int)
+
+            yield idx_train, idx_test
